@@ -17,6 +17,7 @@ import aiohttp
 import ssl
 import random
 from pydub.silence import detect_nonsilent
+from gtts import gTTS
 
 nest_asyncio.apply()
 
@@ -448,9 +449,76 @@ def generate_translation_review_file(
                 groups[i][-1].text += "."
         i += 1
 
-    # 4) Écriture du fichier de review
+    # 4) DÉTECTION ET CORRECTION AUTOMATIQUE DES GAPS
+    print("🔍 Vérification des gaps temporels...")
+    
+    # Calculer les timings corrigés
+    corrected_groups = []
+    current_time = 0.0
+    gaps_fixed = 0
+    
+    for group in groups:
+        start_s = group[0].start.ordinal / 1000
+        end_s = group[-1].end.ordinal / 1000
+        duration = end_s - start_s
+        
+        # Détecter le gap
+        gap = start_s - current_time
+        
+        if gap > 0.01:  # Gap de plus de 10ms
+            print(f"⚠️  GAP DÉTECTÉ: {gap:.2f}s avant le groupe {len(corrected_groups)+1}")
+            print(f"   Ancien timing: {start_s:.2f}s - {end_s:.2f}s")
+            
+            # Corriger le timing
+            new_start_s = current_time
+            new_end_s = current_time + duration
+            
+            print(f"   Nouveau timing: {new_start_s:.2f}s - {new_end_s:.2f}s")
+            
+            # Créer un nouveau groupe avec les timings corrigés
+            corrected_group = []
+            for sub in group:
+                # Ajuster les timings relatifs
+                original_start = sub.start.ordinal / 1000
+                original_end = sub.end.ordinal / 1000
+                
+                # Calculer la position relative dans le segment original
+                relative_start = original_start - start_s
+                relative_end = original_end - start_s
+                
+                # Appliquer aux nouveaux timings
+                new_sub_start = new_start_s + relative_start
+                new_sub_end = new_start_s + relative_end
+                
+                # Créer un nouveau SubRipItem avec les timings corrigés
+                new_sub = pysrt.SubRipItem(
+                    index=sub.index,
+                    start=pysrt.SubRipTime(seconds=new_sub_start),
+                    end=pysrt.SubRipTime(seconds=new_sub_end),
+                    text=sub.text
+                )
+                corrected_group.append(new_sub)
+            
+            corrected_groups.append(corrected_group)
+            current_time = new_end_s
+            gaps_fixed += 1
+            
+        else:
+            # Pas de gap significatif, garder le timing original
+            corrected_groups.append(group)
+            current_time = end_s
+
+    # Utiliser les groupes corrigés
+    groups = corrected_groups
+    
+    if gaps_fixed > 0:
+        print(f"✅ {gaps_fixed} gaps temporels corrigés automatiquement!")
+    else:
+        print("✅ Aucun gap détecté - timings déjà parfaits!")
+
+    # 5) Écriture du fichier de review
     with open(review_file_path, "w", encoding="utf-8") as f:
-        f.write("Translation Review File\n")
+        f.write("Translation Review File - English to French\n")
         f.write("Le découpage en phrases ci-dessous est **celui utilisé** en TTS.\n")
         f.write("Ajustez si besoin **Final Translation**, **Voice Speed**, **Pre/Post-Silence**, "
                 "**Start-Offset:**, **End-Offset:**, **Inter-Phrase-Silence:**\n")
@@ -498,6 +566,18 @@ def generate_translation_review_file(
             f.write("\n----------------------------------------------------------------\n\n")
 
     print(f"✅ Review file créé : {review_file_path} ({len(groups)} segments)")
+    
+    # Vérification finale des gaps
+    print("🔍 Vérification finale de la synchronisation...")
+    if verify_no_gaps_in_review_file(review_file_path):
+        print("🎯 PERFECT! Aucun gap détecté - synchronisation garantie!")
+    else:
+        print("⚠️  Des gaps ont été détectés, tentative de correction automatique...")
+        if fix_gaps_in_existing_review_file(review_file_path):
+            print("✅ Correction automatique réussie!")
+        else:
+            print("❌ Correction automatique échouée - vérification manuelle nécessaire")
+    
     input("Tapez 'Y' pour continuer…")
 
 
@@ -558,18 +638,113 @@ def parse_review_fileOLDA(review_file_path):
     print(f"✅ Parsed {len(segments)} segments depuis le review file.")
     return segments
 
-# ============== TTS Functions: Edge TTS Only with Debug Logging ==============
+# ============== Gap Detection and Correction Functions ==============
+def verify_no_gaps_in_review_file(review_file_path):
+    """
+    Vérifie qu'il n'y a pas de gaps dans le fichier review
+    Retourne True si aucun gap, False sinon
+    """
+    import re
+    
+    with open(review_file_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    
+    # Extraire tous les segments avec leurs timings
+    segment_pattern = r'Segment (\d+) \(start: ([\d.]+)s, end: ([\d.]+)s\)'
+    segments = re.findall(segment_pattern, content)
+    
+    gaps_found = []
+    
+    for i in range(len(segments) - 1):
+        current_end = float(segments[i][2])
+        next_start = float(segments[i+1][1])
+        gap = next_start - current_end
+        
+        if gap > 0.01:  # Gap de plus de 10ms
+            gaps_found.append({
+                'from_segment': int(segments[i][0]),
+                'to_segment': int(segments[i+1][0]),
+                'gap': gap,
+                'current_end': current_end,
+                'next_start': next_start
+            })
+    
+    if gaps_found:
+        print(f"❌ {len(gaps_found)} GAPS DÉTECTÉS:")
+        for gap in gaps_found:
+            print(f"   Segment {gap['from_segment']} → {gap['to_segment']}: {gap['gap']:.2f}s")
+        return False
+    else:
+        print("✅ AUCUN GAP DÉTECTÉ - Synchronisation parfaite!")
+        return True
+
+
+def fix_gaps_in_existing_review_file(review_file_path):
+    """
+    Corrige les gaps dans un fichier review existant
+    """
+    import re
+    
+    with open(review_file_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    
+    # Extraire tous les segments avec leurs timings
+    segment_pattern = r'Segment (\d+) \(start: ([\d.]+)s, end: ([\d.]+)s\)'
+    segments = re.findall(segment_pattern, content)
+    
+    if not segments:
+        print("❌ Aucun segment trouvé dans le fichier")
+        return False
+    
+    # Calculer les corrections
+    corrections = {}
+    current_time = 0.0
+    
+    for i, (seg_num, start_str, end_str) in enumerate(segments):
+        start_s = float(start_str)
+        end_s = float(end_str)
+        duration = end_s - start_s
+        
+        gap = start_s - current_time
+        
+        if gap > 0.01:  # Gap détecté
+            new_start = current_time
+            new_end = current_time + duration
+            corrections[int(seg_num)] = (new_start, new_end)
+            print(f"🔧 Segment {seg_num}: {start_s:.2f}s-{end_s:.2f}s → {new_start:.2f}s-{new_end:.2f}s")
+            current_time = new_end
+        else:
+            current_time = end_s
+    
+    # Appliquer les corrections
+    if corrections:
+        for seg_num, (new_start, new_end) in corrections.items():
+            old_pattern = f"Segment {seg_num} \\(start: [\\d.]+\\.\\d{{2}}s, end: [\\d.]+\\.\\d{{2}}s\\)"
+            new_timing = f"Segment {seg_num} (start: {new_start:.2f}s, end: {new_end:.2f}s)"
+            content = re.sub(old_pattern, new_timing, content)
+        
+        # Sauvegarder
+        with open(review_file_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        
+        print(f"✅ {len(corrections)} corrections appliquées au fichier review")
+        return True
+    else:
+        print("✅ Aucune correction nécessaire")
+        return False
+
+# ============== TTS Functions: Edge TTS with gTTS Fallback ==============
 async def robust_synthesize_phrase(
     phrase: str,
     output_path: str,
     voice: str = "fr-FR-DeniseNeural",
     rate: str = "+0%",
-    max_retries: int = 10
+    max_retries: int = 3
 ):
     """
-    Synthesize speech using Edge TTS with robust retry logic.
-    Detailed debug messages are printed for each attempt.
+    Synthesize speech using Edge TTS with gTTS fallback.
     """
+    # Try Edge TTS first
     for attempt in range(1, max_retries+1):
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
@@ -578,17 +753,28 @@ async def robust_synthesize_phrase(
                     voice=voice,
                     rate=rate
                 )
-                print(f"[Debug] Attempt {attempt}/{max_retries}: Synthesizing phrase: '{phrase[:30]}…'")
+                print(f"[Debug] Attempt {attempt}/{max_retries}: Synthesizing phrase with Edge TTS: '{phrase[:30]}…'")
                 await communicate.save(output_path)
                 print(f"[Debug] Phrase synthesized successfully to {output_path}")
                 return
         except Exception as e:
             wait_time = 2 ** attempt + random.random()
-            print(f"[Error] Attempt {attempt}/{max_retries} failed for phrase: '{phrase[:30]}…'. Exception: {e}")
+            print(f"[Error] Edge TTS attempt {attempt}/{max_retries} failed for phrase: '{phrase[:30]}…'. Exception: {e}")
             if attempt < max_retries:
                 print(f"[Debug] Retrying in {wait_time:.1f}s…")
                 await asyncio.sleep(wait_time)
-    raise RuntimeError(f"Failed to synthesize phrase after {max_retries} attempts: {phrase[:30]}…")
+    
+    # Fallback to gTTS
+    try:
+        print(f"[Debug] Falling back to gTTS for phrase: '{phrase[:30]}…'")
+        from gtts import gTTS
+        tts = gTTS(text=phrase, lang='fr', slow=False)
+        tts.save(output_path)
+        print(f"[Debug] Phrase synthesized successfully with gTTS to {output_path}")
+        return
+    except Exception as e:
+        print(f"[Error] gTTS fallback failed for phrase: '{phrase[:30]}…'. Exception: {e}")
+        raise RuntimeError(f"Failed to synthesize phrase with both Edge TTS and gTTS: {phrase[:30]}…")
 
 async def synthesize_phrase_edge_hybrid(
     phrase: str,
@@ -707,12 +893,15 @@ async def async_generate_translated_audio_with_sync_using_review(
     subtitle_source_path, output_audio_path,
     debug_log_path, review_file_path
 ):
-    # 1) Génération / mise à jour du review file
+    # 1) (Re)génération systématique du review file avec détection de gaps
     generate_translation_review_file(
         subtitle_source_path,
         review_file_path,
+        from_lang="en",
+        to_lang="fr",
         max_group_duration_secs=25.0
     )
+    print("✅ Review file régénéré avec détection automatique des gaps.")
 
     # 2) Lecture du review file enrichi
     segments = parse_review_file(review_file_path)
